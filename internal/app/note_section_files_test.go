@@ -14,6 +14,7 @@ import (
 	"github.com/Ciao1019/ArcMD/internal/mdz"
 	"github.com/Ciao1019/ArcMD/internal/space"
 	"github.com/Ciao1019/ArcMD/internal/vault"
+	"github.com/Ciao1019/ArcMD/internal/wiki"
 )
 
 func noteSectionFile(t *testing.T, sp *space.Space, rel, text string) {
@@ -285,6 +286,103 @@ func TestNoteSectionFilesMarkdownExtension(t *testing.T) {
 	a.newName = "After"
 	a.commitRename()
 	checkSectionFile(t, a, sp, "Host.md", sp.ID, "After.markdown", 1)
+}
+
+// Moving a folder must not let a note left behind take over the references
+// to a namesake inside it.
+func TestNoteSectionFilesAcrossSpacesWithNamesake(t *testing.T) {
+	a, _ := newTestApp(t)
+	src := a.state.ActiveSpace()
+	dst := a.state.Add("Other", t.TempDir())
+	noteSectionFile(t, src, "Trip.md", "# Details\n\nAt the root")
+	noteSectionFile(t, src, "Bundle/Trip.md", "# Details\n\nIn the folder")
+	noteSectionFile(t, src, "Host.md", "[[/Bundle/Trip#Details|Shown]]\n\n![[/Bundle/Trip#Details|Shown]]")
+	noteSectionFile(t, src, "Index.md", "[[Bundle/Trip.md]] and [[Trip]]")
+	a.refreshTree()
+	check := func(want *space.Space) {
+		t.Helper()
+		checkSectionFile(t, a, src, "Host.md", want.ID, "Bundle/Trip.md", 1)
+		for _, host := range []string{"Host.md", "Index.md"} {
+			text, err := vault.Read(src.Root, host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			links := wiki.Links(text)
+			if len(links) == 0 {
+				t.Fatalf("%s lost its links: %q", host, text)
+			}
+			link := links[0]
+			if host == "Host.md" && !strings.HasSuffix(text[link.Start:link.End], "#Details|Shown]]") {
+				t.Errorf("lost heading or alias in %q", text)
+			}
+			if host == "Index.md" && !strings.Contains(text, "[[Trip]]") {
+				t.Errorf("a bare link changed: %q", text)
+			}
+			if sp, rel, ok := a.findWiki(src.ID, host, link.Target); !ok || sp != want || rel != "Bundle/Trip.md" {
+				t.Errorf("%s: wrong destination for %q", host, link.Target)
+			}
+		}
+	}
+	if to := a.moveAcross(src.ID, "Bundle", dst.ID, ""); to != "Bundle" {
+		t.Fatalf("moved to %q", to)
+	}
+	check(dst)
+	if to := a.moveAcross(dst.ID, "Bundle", src.ID, ""); to != "Bundle" {
+		t.Fatalf("moved back to %q", to)
+	}
+	check(src)
+}
+
+func TestNoteSectionFilesAcrossSpacesKeepsLocalPaths(t *testing.T) {
+	a, _ := newTestApp(t)
+	src := a.state.ActiveSpace()
+	dst := a.state.Add("Other", t.TempDir())
+	noteSectionFile(t, src, "Bundle/Trip.md", "# Details\n\nAt the root")
+	noteSectionFile(t, dst, "Bundle/Trip.md", "# Details\n\nAlready there")
+	noteSectionFile(t, src, "Notes/Bundle/Trip.md", "# Details\n\nBeside Host")
+	noteSectionFile(t, src, "Notes/Host.md", "[[Bundle/Trip]]\n\n![[Bundle/Trip#Details|Shown]]")
+	a.refreshTree()
+	a.open("Notes/Host.md")
+	a.doc.source = true
+	a.doc.ensureSourceInit()
+	a.doc.preview += "\n\n[[/Bundle/Trip]]\n\n![[/Bundle/Trip#Details|Shown]]\n\nPending edit"
+	to := a.moveAcross(src.ID, "Bundle", dst.ID, "")
+	if to == "" || to == "Bundle" {
+		t.Fatalf("expected a numbered destination, got %q", to)
+	}
+	text := a.doc.preview
+	if !strings.Contains(text, "Pending edit") || !strings.Contains(text, "[[Bundle/Trip]]") {
+		t.Fatalf("lost a local link or an edit: %q", text)
+	}
+	urls, links := a.doc.ed.ImageURLs(), wiki.Links(text)
+	if len(urls) != 2 || len(links) != 2 {
+		t.Fatalf("lost references: %q", text)
+	}
+	for i, want := range []place{{src.ID, "Notes/Bundle/Trip.md"}, {dst.ID, to + "/Trip.md"}} {
+		if sp, rel, _, err := a.resolveNoteSection(a.doc, urls[i]); err != nil || sp.ID != want.space || rel != want.rel {
+			t.Errorf("wrong destination for %q: %v", urls[i], err)
+		}
+		if sp, rel, ok := a.findWiki(src.ID, a.doc.rel, links[i].Target); !ok || sp.ID != want.space || rel != want.rel {
+			t.Errorf("wrong destination for %q", links[i].Target)
+		}
+	}
+}
+
+// A section without an explicit extension looks for .md before .markdown,
+// even though the latter sorts first for an ordinary wiki link.
+func TestNoteSectionFilesAcrossSpacesWithSharedStem(t *testing.T) {
+	a, _ := newTestApp(t)
+	src := a.state.ActiveSpace()
+	dst := a.state.Add("Other", t.TempDir())
+	noteSectionFile(t, src, "Bundle/Trip.markdown", "# Details\n\nOther")
+	noteSectionFile(t, src, "Bundle/Trip.md", "# Details\n\nMarkdown")
+	noteSectionFile(t, src, "Host.md", "![[/Bundle/Trip#Details|Shown]]")
+	a.refreshTree()
+	checkSectionFile(t, a, src, "Host.md", src.ID, "Bundle/Trip.md", 1)
+	if to := a.moveAcross(src.ID, "Bundle", dst.ID, ""); to != "Bundle" {
+		t.Fatalf("moved to %q", to)
+	}
+	checkSectionFile(t, a, src, "Host.md", dst.ID, "Bundle/Trip.md", 1)
 }
 
 func TestNoteSectionFilesCrossSpaceNamePriority(t *testing.T) {
